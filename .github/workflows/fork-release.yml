@@ -1,4 +1,4 @@
-# Publishes a GitHub release of this fork for every push to main, so the admin page's Update Now (which reads this repository's releases) installs the fork's latest build rather than upstream's.
+# Publishes a GitHub release of this fork for every push to main that changes more than memory notes or docs, so the admin page's Update Now (which reads this repository's releases) installs the fork's latest build rather than upstream's.
 #
 # Each push is tagged with the next patch version after this fork's newest vX.Y.Z tag (v0.2.14 -> v0.2.15). When a "Sync fork" brings in a higher upstream VERSION, that version is used as is and carries upstream's release notes when upstream has the same tag. The version lives only in the tag: Release stamps it into the build, and this fork never commits a VERSION bump (upstream's Release no longer syncs the file, so upstream syncs never conflict on it). Release refuses a tag whose committed VERSION differs from the tag unless allow_version_mismatch is set, so this workflow always sets it. A tag pushed with GITHUB_TOKEN starts no workflow, so Release is dispatched rather than triggered by the tag.
 name: Fork release
@@ -6,6 +6,11 @@ name: Fork release
 on:
   push:
     branches: [main]
+    # Pushes that only touch these paths (agent memory notes, docs) do not cut a release. Run the workflow by hand to release anyway.
+    paths-ignore:
+      - '.claude/**'
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 permissions:
