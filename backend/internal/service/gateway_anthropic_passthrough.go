@@ -303,14 +303,21 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	if account != nil && account.IsAnthropicPlainAPIEnabled() {
 		body = stripClaudeCodeBodyMarkers(body)
 	}
+	// Protocol-aware base, same source as buildUpstreamRequest: CN and multi-protocol accounts
+	// build /v1/messages from the protocol base (no ?beta=true); classic anthropic keeps
+	// GetBaseURL()+"/v1/messages?beta=true". Auth and clamp use the base actually selected.
 	targetURL := claudeAPIURL
 	baseURL := getAnthropicGatewayBaseURL(account)
-	if baseURL != "" {
-		validatedURL, err := s.validateUpstreamBaseURL(baseURL)
+	if account.Type == AccountTypeAPIKey {
+		protocolTargetURL, err := s.anthropicUpstreamTargetURL(account, "/v1/messages")
 		if err != nil {
 			return nil, nil, err
 		}
-		targetURL = buildAnthropicMessagesURL(validatedURL)
+		if protocolTargetURL != "" {
+			targetURL = protocolTargetURL
+		} else if account.Platform != PlatformAnthropic {
+			return nil, nil, fmt.Errorf("account %d (%s) has no anthropic base url and cannot default to api.anthropic.com", account.ID, account.Platform)
+		}
 	}
 
 	// 能力维度 body sanitize：透传路径上 anthropic-beta header 原样透传客户端值，
