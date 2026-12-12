@@ -213,27 +213,41 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 }
 
 // normalizeDeepSeekResponsesRequestBody 适配无状态 CN Responses 端点：
-// 强制 store=false 并清除 previous_response_id（DeepSeek / Kimi 官方
-// Responses 均不支持服务端状态存储，携带这些字段会被拒绝）。
+// 强制 store=false 并清除 previous_response_id（DeepSeek / Kimi / Ollama Cloud
+// 官方 Responses 均不支持服务端状态存储，携带这些字段会被拒绝）。
 //
 // DeepSeek 另需把兼容格式的图片输入归一化为官方 image_url 字段；openai
 // 平台但 base_url 指向 api.deepseek.com 的映射账号同样走这条出站改写。
 // 非 CN / 非 DeepSeek 上游原样返回。
-func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte {
+//
+// 请求体携带非 null 的 conversation 时返回 *openAIResponsesStatelessFieldError
+// 且不改写 body：一律 400 是产品选择——显式失败优于静默丢上下文——不是该用法
+// 不存在。依赖 conversation 的客户端把历史存在服务端、通常不重发 input，静默剥离
+// 等于静默丢上下文（回答质量下降且零错误信号）。已知代价是 conversation + 完整
+// input 的 non-stream 用法被误伤；出现真实此类客户端时按平台/账号开关显式
+// 放行，不得回退静默剥离。
+//
+// 判定用 Type != gjson.Null 而非 Exists()：gjson 对 JSON null 也返回
+// Exists()==true（Raw 非空），而 conversation: null 语义上与「省略该字段」等价
+// （很多客户端会把可选字段序列化成 null），必须按无会话依赖正常出站。
+func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) ([]byte, error) {
 	if account == nil {
-		return body
+		return body, nil
 	}
 	applyStateless := account.UsesNativeCNResponses()
 	applyImages := shouldAliasDeepSeekResponsesInputImages(account)
 	if !applyStateless && !applyImages {
-		return body
+		return body, nil
+	}
+	if applyStateless && gjson.GetBytes(body, "conversation").Type != gjson.Null {
+		return body, &openAIResponsesStatelessFieldError{field: "conversation"}
 	}
 
 	normalized := body
 	if applyStateless {
 		patched, err := sjson.SetBytes(normalized, "store", false)
 		if err != nil {
-			return body
+			return body, fmt.Errorf("force responses store=false: %w", err)
 		}
 		normalized = patched
 		if stripped, err := sjson.DeleteBytes(normalized, "previous_response_id"); err == nil {
@@ -243,11 +257,11 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 
 	var requestBody map[string]any
 	if err := decodeOpenAIJSONUseNumber(normalized, &requestBody); err != nil {
-		return normalized
+		return normalized, nil
 	}
 	input, exists := requestBody["input"]
 	if !exists {
-		return normalized
+		return normalized, nil
 	}
 
 	changed := false
@@ -263,13 +277,42 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 		}
 	}
 	if !changed {
-		return normalized
+		return normalized, nil
 	}
 	rebuilt, err := marshalOpenAIUpstreamJSON(requestBody)
 	if err != nil {
-		return normalized
+		return normalized, nil
 	}
-	return rebuilt
+	normalized = rebuilt
+	return normalized, nil
+}
+
+// openAIResponsesStatelessFieldError 标记请求体携带无状态 Responses 端点不支持
+// 的服务端状态字段（如 conversation）。网关必须把它应答为 400
+// invalid_request_error，不得向上游转发，也不得触发账号 failover。
+type openAIResponsesStatelessFieldError struct {
+	field string
+}
+
+func (e *openAIResponsesStatelessFieldError) Error() string {
+	return fmt.Sprintf(
+		"%s is not supported on this stateless /responses endpoint: omit it and send the full input with store=false",
+		e.field,
+	)
+}
+
+// respondOpenAIStatelessFieldError 按 stripOpenAIResponsesInputNamespaces 的先例
+// 把无状态端点不支持的字段应答为 400 invalid_request_error（由服务层写出响应，
+// handler 侧 ensureForwardErrorResponse 检测到响应已提交便不再追加 fallback）。
+// 写前 MarkResponseCommitted 与 cyber_policy / grok content 拒绝及 ollama_cloud
+// 定价预检 400 同款：本 400 的错误消息（"%s is not supported ..."）不在
+// openAIForwardErrorAlreadyCommunicated 识别的消息前缀里，不置位的话 handler 会因
+// Writer 已写出而向 JSON body 尾部追加 SSE 终止帧，污染响应体。
+func respondOpenAIStatelessFieldError(c *gin.Context, statelessErr *openAIResponsesStatelessFieldError) {
+	if c == nil {
+		return
+	}
+	writeServiceLocalInvalidRequestResponse(c, statelessErr.Error())
 }
 
 func shouldAliasDeepSeekResponsesInputImages(account *Account) bool {
@@ -1763,8 +1806,19 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	return replaceOpenAIRawInput(normalized, input, items), true, nil
 }
 
+func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
+	if openai.GPT63ModelID(model) == "" {
+		return body, nil
+	}
+	if err := validateGPT61RawEffort(body, model); err != nil {
+		return body, err
+	}
+	normalized, _, err := normalizeGPT6ResponsesSampling(body, model)
+	return normalized, err
+}
+
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
@@ -2725,6 +2779,32 @@ func writeOpenAIFastPolicyBlockedResponse(c *gin.Context, err *OpenAIFastBlocked
 	})
 }
 
+// writeOpenAIReasoningEffortPolicyDeniedResponse writes a 403 JSON response
+// (or a Responses SSE failure event when compact/slot-wait keepalive already
+// committed HTTP 200 text/event-stream headers) for a request denied by the
+// group reasoning effort policy.
+func writeOpenAIReasoningEffortPolicyDeniedResponse(c *gin.Context, err error) {
+	if c == nil || err == nil {
+		return
+	}
+	MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+	MarkResponseCommitted(c)
+	if StopOpenAICompactSSEKeepaliveCommitted(c) ||
+		(c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+		writeOpenAICompactSSEFailureMessage(c, http.StatusForbidden, "permission_error", err.Error())
+		return
+	}
+	if c.Writer == nil {
+		return
+	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"error": gin.H{
+			"type":    "permission_error",
+			"message": err.Error(),
+		},
+	})
+}
+
 // applyOpenAIFastPolicyToWSResponseCreate evaluates the OpenAI fast policy
 // against a single client→upstream WebSocket frame whose top-level
 // "type"=="response.create". It mirrors the HTTP-side
@@ -3238,54 +3318,30 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }
 
-func normalizeOpenAIReasoningEffort(raw string) string {
-	value := strings.ToLower(strings.TrimSpace(raw))
-	if value == "" {
-		return ""
-	}
-
-	// Normalize separators for "x-high"/"x_high" variants.
-	value = strings.NewReplacer("-", "", "_", "", " ", "").Replace(value)
-
-	switch value {
-	case "none", "minimal", "low", "medium", "high":
-		return value
-	case "xhigh", "extrahigh", "max":
-		return "xhigh"
-	default:
-		// Only store known effort levels for now to keep UI consistent.
-		return ""
-	}
-}
-
 func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
-	if strings.EqualFold(strings.TrimSpace(raw), "none") && openai.IsGPT6SolOrLunaModelSpelling(model) {
-		return "none"
+	effort := normalizeReasoningEffortMappingSource(raw)
+	if effort == "max" && usesLegacyOpenAIMaxEffort(model) {
+		return "xhigh"
 	}
-	if strings.EqualFold(strings.TrimSpace(raw), "max") && supportsOpenAIReasoningEffortMax(model) {
-		return "max"
-	}
-	return normalizeOpenAIReasoningEffort(raw)
+	return effort
 }
 
-// supportsOpenAIReasoningEffortMax reports model families whose upstream scale
-// has a distinct max level. Other models keep the legacy max -> xhigh behavior.
-func supportsOpenAIReasoningEffortMax(model string) bool {
-	if isOpenAIGPT6Model(model) || isOpenAIGPT56Model(model) {
-		return true
+// 新模型默认保留 max。只匹配明确的旧型号及其已知后缀，避免把相似名称误判为旧模型。
+func usesLegacyOpenAIMaxEffort(model string) bool {
+	id := strings.TrimSuffix(canonicalizeOpenAIModelAliasSpelling(model), "-openai-compact")
+	if i := strings.LastIndexByte(id, '-'); i >= 0 && isOpenAIGPT6EffortSuffix(id[i+1:]) {
+		id = id[:i]
 	}
-
-	normalized := strings.ToLower(lastOpenAIModelSegment(model))
-	normalized = strings.ReplaceAll(normalized, "_", "-")
-	switch {
-	case strings.HasPrefix(normalized, "deepseek-v4"), strings.HasPrefix(normalized, "deepseek-flash"):
-		// deepseek-flash（= DeepSeek-V4.1-Flash）与 v4 系同为 low/high/max 档位。
-		return true
-	case strings.HasPrefix(normalized, "glm-"):
-		return true
-	case strings.HasPrefix(normalized, "kimi-"), strings.HasPrefix(normalized, "moonshot-"):
-		return true
-	case normalized == "k3" || strings.HasPrefix(normalized, "k3-") || isKimiK31Model(normalized):
+	if n := len(id); n > 11 && id[n-11] == '-' && isCodexDateSuffix(id[n-10:]) {
+		id = id[:n-11]
+	}
+	switch id {
+	case "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "codex-mini-latest",
+		"gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini",
+		"gpt-5.2", "gpt-5.2-codex", "gpt-5.2-pro",
+		"gpt-5.3", "gpt-5.3-codex", "gpt-5.3-codex-spark",
+		"gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4-pro", "gpt-5.4-chat-latest",
+		"gpt-5.5", "gpt-5.5-pro":
 		return true
 	default:
 		return false
@@ -3305,7 +3361,7 @@ func validateGPT61CompatRequest(body []byte, model string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
-	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" {
+	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
