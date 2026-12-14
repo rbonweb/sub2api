@@ -77,6 +77,10 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
+	// response_format 在 Anthropic 上游没有等价参数，内联为 system 指令；
+	// 返回是否请求了 JSON 输出，供非流式响应做围栏剥离。
+	jsonOutput := applyClaudeChatResponseFormat(anthropicReq, ccReq.ResponseFormat)
+
 	// 4. Force upstream streaming（客户端原始终决定响应格式；
 	// 上游恒为流式，非流式由缓冲路径组装）。
 	anthropicReq.Stream = true
@@ -146,11 +150,13 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	if clientStream {
 		return s.handleCCStreamingFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
 	}
-	return s.handleCCBufferedFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime)
+	return s.handleCCBufferedFromNativeAnthropic(resp, c, originalModel, billingModel, upstreamModel, reasoningEffort, startTime, jsonOutput)
 }
 
 // handleCCBufferedFromNativeAnthropic reads Anthropic SSE events, assembles the
 // full response, then converts Anthropic → Responses → Chat Completions.
+// unwrapJSONFence 仅在请求带 json_object/json_schema response_format 时传 true，
+// 把整体包裹在 markdown 围栏里的 JSON 回复还原为裸 JSON。
 func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	resp *http.Response,
 	c *gin.Context,
@@ -159,6 +165,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	upstreamModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	unwrapJSONFence ...bool,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
@@ -286,6 +293,9 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	ccResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+	if len(unwrapJSONFence) > 0 && unwrapJSONFence[0] {
+		stripFencedJSONChatResponse(ccResp)
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)

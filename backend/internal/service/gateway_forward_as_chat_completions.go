@@ -81,6 +81,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
 	}
 
+	// response_format 在 Anthropic 上游没有等价参数，内联为 system 指令；
+	// 返回是否请求了 JSON 输出，供非流式响应做围栏剥离。
+	jsonOutput := applyClaudeChatResponseFormat(anthropicReq, ccReq.ResponseFormat)
+
 	// 3. Force upstream streaming
 	anthropicReq.Stream = true
 	reqStream := true
@@ -250,7 +254,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 		}
 	} else {
-		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, jsonOutput)
 	}
 
 	return result, handleErr
@@ -280,6 +284,8 @@ func extractCCReasoningEffortFromBody(body []byte, modelCandidates ...string) *s
 
 // handleCCBufferedFromAnthropic reads Anthropic SSE events, assembles the full
 // response, then converts Anthropic → Responses → Chat Completions.
+// unwrapJSONFence 仅在请求带 json_object/json_schema response_format 时传 true，
+// 把整体包裹在 markdown 围栏里的 JSON 回复还原为裸 JSON。
 func (s *GatewayService) handleCCBufferedFromAnthropic(
 	resp *http.Response,
 	c *gin.Context,
@@ -287,6 +293,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	unwrapJSONFence ...bool,
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
@@ -397,6 +404,9 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	// Chain: Anthropic → Responses → Chat Completions
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	ccResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+	if len(unwrapJSONFence) > 0 && unwrapJSONFence[0] {
+		stripFencedJSONChatResponse(ccResp)
+	}
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
